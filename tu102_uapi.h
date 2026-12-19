@@ -25,6 +25,7 @@ struct tu102_info {
 	__u32 irq_count;
 	__u32 msi_enabled;
 	__u32 _pad;
+	__u32 _pad1b;
 	__u64 bar1_phys;
 	__u64 bar1_size;
 	__u64 bar1_vram_base;

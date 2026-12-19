@@ -1753,11 +1753,12 @@ static int tu102_gr_sync(struct tu102_dev *dev, u32 target_fence, u32 timeout_ms
 	return ret;
 }
 
-static bool tu102_qmd_va_valid(struct tu102_dev *dev, u64 va)
+static bool tu102_qmd_va_valid(struct tu102_dev *dev, u64 va,
+			       struct file *owner)
 {
 	if (!va || (va & 0xffULL))
 		return false;
-	if (tu102_vram_range_valid(dev, va, 256ULL))
+	if (tu102_vram_range_valid(dev, va, 256ULL, owner))
 		return true;
 	if (dev->qmd_ring_ready && va >= TU102_QMD_RING_VA &&
 	    va + 256ULL <= TU102_QMD_RING_VA + TU102_QMD_RING_SIZE)
@@ -1766,7 +1767,8 @@ static bool tu102_qmd_va_valid(struct tu102_dev *dev, u64 va)
 }
 
 static int tu102_gr_submit_batch(struct tu102_dev *dev,
-				 struct tu102_compute_batch *req)
+				 struct tu102_compute_batch *req,
+				 struct file *owner)
 {
 	u32 *gpfifo, *pb_base, *pb;
 	u64 *qvas;
@@ -1815,7 +1817,7 @@ static int tu102_gr_submit_batch(struct tu102_dev *dev,
 	}
 
 	for (k = 0; k < req->count; k++) {
-		if (!tu102_qmd_va_valid(dev, qvas[k])) {
+		if (!tu102_qmd_va_valid(dev, qvas[k], owner)) {
 			ret = -EINVAL;
 			goto out_unlock;
 		}

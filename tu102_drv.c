@@ -299,6 +299,9 @@ static void tu102_fill_info(struct tu102_dev *dev, struct tu102_info *info)
 	bool temp_valid = false;
 	u16 lnksta = 0;
 
+	BUILD_BUG_ON(sizeof(struct tu102_info) != 144);
+	BUILD_BUG_ON(offsetof(struct tu102_info, bar1_phys) != 88);
+
 	memset(info, 0, sizeof(*info));
 
 	info->boot0 = ioread32(dev->bar0 + NV_PMC_BOOT_0);
@@ -1743,9 +1746,11 @@ static u64 tu102_vram_free_bytes(struct tu102_dev *dev)
 	return total;
 }
 
-static bool tu102_vram_range_valid(struct tu102_dev *dev, u64 va, u64 bytes)
+static bool tu102_vram_range_valid(struct tu102_dev *dev, u64 va, u64 bytes,
+				   struct file *owner)
 {
 	struct tu102_vram_block *b;
+	bool is_admin = owner ? capable(CAP_SYS_ADMIN) : true;
 	u64 end;
 	bool ok = false;
 
@@ -1754,7 +1759,8 @@ static bool tu102_vram_range_valid(struct tu102_dev *dev, u64 va, u64 bytes)
 
 	mutex_lock(&dev->vram_lock);
 	list_for_each_entry(b, &dev->vram_blocks, list) {
-		if (b->in_use && va >= b->base && end <= b->base + b->size) {
+		if (b->in_use && (!owner || b->owner == owner || is_admin) &&
+		    va >= b->base && end <= b->base + b->size) {
 			ok = true;
 			break;
 		}
@@ -1845,14 +1851,20 @@ static int tu102_vram_alloc(struct tu102_dev *dev, struct tu102_vram_alloc *req,
 }
 
 static int tu102_vram_free(struct tu102_dev *dev,
-			   const struct tu102_vram_free *req)
+			   const struct tu102_vram_free *req,
+			   struct file *owner)
 {
 	struct tu102_vram_block *b;
+	bool is_admin = owner ? capable(CAP_SYS_ADMIN) : true;
 	int ret = -ENOENT;
 
 	mutex_lock(&dev->vram_lock);
 	list_for_each_entry(b, &dev->vram_blocks, list) {
 		if (b->in_use && b->base == req->gpu_va) {
+			if (owner && b->owner != owner && !is_admin) {
+				ret = -EPERM;
+				break;
+			}
 			b->in_use = false;
 			b->owner = NULL;
 			if (!list_is_last(&b->list, &dev->vram_blocks)) {
@@ -1953,7 +1965,8 @@ static int tu102_copy_stage_to_user(struct tu102_dev *dev, void __user *udst,
 	return 0;
 }
 
-static int tu102_vram_memcpy(struct tu102_dev *dev, struct tu102_memcpy *req)
+static int tu102_vram_memcpy(struct tu102_dev *dev, struct tu102_memcpy *req,
+			     struct file *owner)
 {
 	u64 t0, done = 0;
 	int ret = 0;
@@ -1968,16 +1981,16 @@ static int tu102_vram_memcpy(struct tu102_dev *dev, struct tu102_memcpy *req)
 
 	switch (req->kind) {
 	case TU102_MEMCPY_H2D:
-		if (!tu102_vram_range_valid(dev, req->dst, req->bytes))
+		if (!tu102_vram_range_valid(dev, req->dst, req->bytes, owner))
 			return -EINVAL;
 		break;
 	case TU102_MEMCPY_D2H:
-		if (!tu102_vram_range_valid(dev, req->src, req->bytes))
+		if (!tu102_vram_range_valid(dev, req->src, req->bytes, owner))
 			return -EINVAL;
 		break;
 	case TU102_MEMCPY_D2D:
-		if (!tu102_vram_range_valid(dev, req->src, req->bytes) ||
-		    !tu102_vram_range_valid(dev, req->dst, req->bytes))
+		if (!tu102_vram_range_valid(dev, req->src, req->bytes, owner) ||
+		    !tu102_vram_range_valid(dev, req->dst, req->bytes, owner))
 			return -EINVAL;
 		break;
 	default:
@@ -2038,7 +2051,8 @@ static int tu102_vram_memcpy(struct tu102_dev *dev, struct tu102_memcpy *req)
 	return ret;
 }
 
-static int tu102_vram_memset(struct tu102_dev *dev, struct tu102_memset *req)
+static int tu102_vram_memset(struct tu102_dev *dev, struct tu102_memset *req,
+			     struct file *owner)
 {
 	u64 t0, done = 0;
 	u32 fill_bytes, c, off = 0;
@@ -2052,7 +2066,7 @@ static int tu102_vram_memset(struct tu102_dev *dev, struct tu102_memset *req)
 		return 0;
 	}
 
-	if (!tu102_vram_range_valid(dev, req->dst_va, req->bytes))
+	if (!tu102_vram_range_valid(dev, req->dst_va, req->bytes, owner))
 		return -EINVAL;
 
 	if (dev->ce_on_gr_chan && READ_ONCE(dev->gr_pending)) {
@@ -2137,26 +2151,26 @@ static void tu102_fill_compute_info(struct tu102_dev *dev,
 }
 
 static int tu102_compute_launch(struct tu102_dev *dev,
-				struct tu102_compute_launch *req)
+				struct tu102_compute_launch *req,
+				struct file *owner)
 {
 	u32 block_threads;
 
 	req->launched = 0;
 
-	if (!req->qmd_va || (req->qmd_va & 0xffULL) ||
-	    !tu102_vram_range_valid(dev, req->qmd_va, 256ULL)) {
+	if (!tu102_qmd_va_valid(dev, req->qmd_va, owner)) {
 		req->status = (u32)(-EINVAL);
 		return -EINVAL;
 	}
 
 	if (!req->shader_va ||
-	    !tu102_vram_range_valid(dev, req->shader_va, 4ULL)) {
+	    !tu102_vram_range_valid(dev, req->shader_va, 4ULL, owner)) {
 		req->status = (u32)(-EINVAL);
 		return -EINVAL;
 	}
 
 	if (!req->cbuf0_va ||
-	    !tu102_vram_range_valid(dev, req->cbuf0_va, 256ULL)) {
+	    !tu102_vram_range_valid(dev, req->cbuf0_va, 256ULL, owner)) {
 		req->status = (u32)(-EINVAL);
 		return -EINVAL;
 	}
@@ -2175,12 +2189,12 @@ static int tu102_compute_launch(struct tu102_dev *dev,
 		return -EINVAL;
 	}
 
-	if (req->sem_va && !tu102_vram_range_valid(dev, req->sem_va, 16ULL)) {
+	if (req->sem_va && !tu102_vram_range_valid(dev, req->sem_va, 16ULL, owner)) {
 		req->status = (u32)(-EINVAL);
 		return -EINVAL;
 	}
 
-	if (!dev->compute_ready) {
+	if (!dev->compute_ready || !dev->gr_bound) {
 		req->status = (u32)(-ENXIO);
 		return -ENXIO;
 	}
@@ -2189,13 +2203,14 @@ static int tu102_compute_launch(struct tu102_dev *dev,
 }
 
 static int tu102_compute_submit_batch(struct tu102_dev *dev,
-				      struct tu102_compute_batch *req)
+				      struct tu102_compute_batch *req,
+				      struct file *owner)
 {
 	if (!dev->compute_ready || !dev->gr_bound) {
 		req->status = (u32)(-ENXIO);
 		return -ENXIO;
 	}
-	return tu102_gr_submit_batch(dev, req);
+	return tu102_gr_submit_batch(dev, req, owner);
 }
 
 static int tu102_compute_sync(struct tu102_dev *dev,
@@ -2363,7 +2378,7 @@ static long tu102_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-		return tu102_vram_free(dev, &req);
+		return tu102_vram_free(dev, &req, filp);
 	}
 	case TU102_IOC_MEMCPY: {
 		struct tu102_memcpy req;
@@ -2371,7 +2386,7 @@ static long tu102_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-		ret = tu102_vram_memcpy(dev, &req);
+		ret = tu102_vram_memcpy(dev, &req, filp);
 		if (ret)
 			return ret;
 		if (copy_to_user(uarg, &req, sizeof(req)))
@@ -2384,7 +2399,7 @@ static long tu102_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-		ret = tu102_vram_memset(dev, &req);
+		ret = tu102_vram_memset(dev, &req, filp);
 		if (ret)
 			return ret;
 		if (copy_to_user(uarg, &req, sizeof(req)))
@@ -2406,7 +2421,7 @@ static long tu102_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-		ret = tu102_compute_launch(dev, &req);
+		ret = tu102_compute_launch(dev, &req, filp);
 		if (copy_to_user(uarg, &req, sizeof(req)))
 			return -EFAULT;
 		return ret;
@@ -2417,7 +2432,7 @@ static long tu102_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
-		ret = tu102_compute_submit_batch(dev, &req);
+		ret = tu102_compute_submit_batch(dev, &req, filp);
 		if (copy_to_user(uarg, &req, sizeof(req)))
 			return -EFAULT;
 		return ret;

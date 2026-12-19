@@ -311,6 +311,61 @@ int main()
         CHECK_CUDA(cudaFree(dA)); CHECK_CUDA(cudaFree(dB)); CHECK_CUDA(cudaFree(dC));
     }
 
+    /* 6. cublasGemmEx (F32 -> CUDA_R_8F_E4M3 output: C1 regression test) */
+    {
+        auto cpu_e4m3_to_float = [](uint8_t bits) -> float {
+            const int sign = (bits >> 7) & 1;
+            const int exp = (bits >> 3) & 0xf;
+            const int mant = bits & 0x7;
+            float f;
+            if (exp == 0)
+                f = (mant == 0) ? 0.0f : std::ldexp((float)mant / 8.0f, -6);
+            else if (exp == 0xf && mant == 0x7)
+                f = NAN;
+            else
+                f = std::ldexp(1.0f + (float)mant / 8.0f, exp - 7);
+            return sign ? -f : f;
+        };
+
+        /* M=6, N=1, K=1 with B[0]=1.0f: output directly equals A */
+        const int M = 6, N = 1, K = 1;
+        const std::vector<float> hA = { 0.0f, -2.5f, 12.0f, 0.005859375f /* 3*2^-9 subnormal */,
+                                        1000.0f /* sat +448 */, -1000.0f /* sat -448 */ };
+        const std::vector<float> hB = { 1.0f };
+        const std::vector<float> hExp = { 0.0f, -2.5f, 12.0f, 0.005859375f, 448.0f, -448.0f };
+        std::vector<uint8_t> hC(M * N, 0xaa);
+
+        float *dA = nullptr, *dB = nullptr;
+        uint8_t *dC = nullptr;
+        CHECK_CUDA(cudaMalloc(&dA, M * K * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&dB, K * N * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&dC, M * N * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMemcpy(dA, hA.data(), M * K * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dB, hB.data(), K * N * sizeof(float), cudaMemcpyHostToDevice));
+
+        float a = 1.0f, b = 0.0f;
+        CHECK_BLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K,
+                                &a, dA, CUDA_R_32F, M, dB, CUDA_R_32F, K,
+                                &b, dC, CUDA_R_8F_E4M3, M, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT));
+        CHECK_CUDA(cudaMemcpy(hC.data(), dC, M * N * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+
+        float max_err = 0.0f;
+        bool ok = true;
+        for (int i = 0; i < M; i++) {
+            float got = cpu_e4m3_to_float(hC[i]);
+            float err = std::fabs(got - hExp[i]);
+            if (err > max_err) max_err = err;
+            if (!(err <= 1e-5f)) ok = false;
+        }
+        /* Ensure saturation bytes are exact: +448 => 0x7e, -448 => 0xfe */
+        if (hC[4] != 0x7e || hC[5] != 0xfe) ok = false;
+        std::printf("[6] cublasGemmEx (F32->E4M3 out, subnormal+sat): max_err=%.6f sat=[0x%02x,0x%02x] %s\n",
+                    max_err, hC[4], hC[5], ok ? "PASSED" : "FAILED");
+        if (!ok) fails++;
+        CHECK_CUDA(cudaFree(dA)); CHECK_CUDA(cudaFree(dB)); CHECK_CUDA(cudaFree(dC));
+    }
+
     CHECK_BLAS(cublasLtDestroy(lt));
     CHECK_BLAS(cublasDestroy(handle));
 

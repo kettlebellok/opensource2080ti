@@ -187,6 +187,46 @@ __device__ static inline float e4m3_to_float(uint8_t bits)
     return sign ? -f : f;
 }
 
+__device__ static inline uint8_t float_to_e4m3(float v)
+{
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    const uint8_t sign = (uint8_t)((u >> 24) & 0x80U);
+    const uint32_t fexp = (u >> 23) & 0xffU;
+    const uint32_t fmant = u & 0x7fffffU;
+
+    if (fexp == 0xffU)
+        return fmant ? (uint8_t)(sign | 0x7fU) : (uint8_t)(sign | 0x7eU);
+    if (fexp == 0U)
+        return sign;
+    if (fabsf(v) >= 448.0f)
+        return (uint8_t)(sign | 0x7eU);
+
+    const int e = (int)fexp - 127;
+    if (e < -6) {
+        const int q = __float2int_rn(fabsf(v) * 512.0f);
+        if (q <= 0)
+            return sign;
+        if (q >= 8)
+            return (uint8_t)(sign | 0x08U);
+        return (uint8_t)(sign | (uint8_t)q);
+    }
+
+    int e4_exp = e + 7;
+    uint32_t mant = fmant >> 20;
+    const uint32_t rem = fmant & 0xfffffU;
+    if (rem > 0x80000U || (rem == 0x80000U && (mant & 1U))) {
+        mant++;
+        if (mant == 8U) {
+            mant = 0U;
+            e4_exp++;
+        }
+    }
+    if (e4_exp > 15 || (e4_exp == 15 && mant >= 7U))
+        return (uint8_t)(sign | 0x7eU);
+    return (uint8_t)(sign | ((uint32_t)e4_exp << 3) | mant);
+}
+
 __device__ static inline float load_elem(const void *base, int64_t idx, int dt)
 {
     if (dt == DT_F32)
@@ -218,7 +258,7 @@ __device__ static inline void store_elem(void *base, int64_t idx, int dt, float 
         ((uint16_t *)base)[idx] = (uint16_t)(u >> 16);
         return;
     }
-    ((uint8_t *)base)[idx] = 0;
+    ((uint8_t *)base)[idx] = float_to_e4m3(v);
 }
 
 __device__ static inline int64_t a_index(int i, int p, int lda, int trans)

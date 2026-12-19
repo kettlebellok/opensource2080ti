@@ -1189,6 +1189,55 @@ static int tu102_gsp_run_cpu_sequencer(struct tu102_dev *dev,
 	return 0;
 }
 
+static int tu102_gsp_handle_event(struct tu102_dev *dev,
+				  const struct r535_gsp_rpc *msg, u32 pay_len)
+{
+	u32 fn = msg->function;
+
+	switch (fn) {
+	case NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER:
+		return tu102_gsp_run_cpu_sequencer(
+			dev,
+			(const struct r535_rpc_run_cpu_sequencer *)msg->data,
+			pay_len);
+	case NV_VGPU_MSG_EVENT_OS_ERROR_LOG:
+		if (pay_len >= sizeof(struct r535_rpc_os_error_log)) {
+			const struct r535_rpc_os_error_log *err =
+				(const struct r535_rpc_os_error_log *)msg->data;
+			dev_err(&dev->pdev->dev,
+				"GSP Xid:%u (rl=%u ch=%u) %.*s\n",
+				err->except_type, err->runlist_id,
+				err->chid,
+				(int)sizeof(err->err_string),
+				err->err_string);
+		}
+		return 0;
+	case NV_VGPU_MSG_EVENT_RC_TRIGGERED:
+		if (pay_len >= 20U) {
+			const u32 *d = (const u32 *)msg->data;
+
+			dev_err(&dev->pdev->dev,
+				"GSP RC triggered: eng=0x%x chid=%u except=%u scope=%u\n",
+				d[0], d[1], d[2], d[3]);
+		}
+		return 0;
+	case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED:
+		dev_err(&dev->pdev->dev,
+			"GSP MMU_FAULT_QUEUED event (len=%u)\n", pay_len);
+		return 0;
+	case NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT:
+	case NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE:
+	case NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA:
+	case NV_VGPU_MSG_EVENT_POST_EVENT:
+		return 0;
+	default:
+		dev_info(&dev->pdev->dev,
+			 "GSP RPC msg event fn=0x%x len=%u\n",
+			 fn, pay_len);
+		return 0;
+	}
+}
+
 static int tu102_gsp_poll_rpc_msg(struct tu102_dev *dev, u32 target_fn,
 				  u32 timeout_ms, struct r535_gsp_rpc **out_msg)
 {
@@ -1200,24 +1249,24 @@ static int tu102_gsp_poll_rpc_msg(struct tu102_dev *dev, u32 target_fn,
 	for (;;) {
 		struct r535_gsp_rpc *msg = tu102_gsp_msgq_recv_one(dev, deadline);
 		u32 fn, res, pay_len;
-		int ret = 0;
+		int ret;
 
 		if (IS_ERR(msg))
 			return PTR_ERR(msg);
 
 		fn = msg->function;
 		res = msg->rpc_result;
-		pay_len = msg->length - sizeof(*msg);
+		pay_len = (msg->length >= sizeof(*msg)) ? (msg->length - sizeof(*msg)) : 0U;
 
-		if (res) {
-			dev_err(&dev->pdev->dev,
-				"GSP RPC msg fn=%u err result=0x%x priv=0x%x\n",
-				fn, res, msg->rpc_result_private);
-			kvfree(msg);
-			return -EINVAL;
-		}
-
+		/* Match target function before checking rpc_result (B4). */
 		if (fn == target_fn) {
+			if (res) {
+				dev_err(&dev->pdev->dev,
+					"GSP RPC msg fn=%u err result=0x%x priv=0x%x\n",
+					fn, res, msg->rpc_result_private);
+				kvfree(msg);
+				return -EINVAL;
+			}
 			if (out_msg)
 				*out_msg = msg;
 			else
@@ -1225,50 +1274,12 @@ static int tu102_gsp_poll_rpc_msg(struct tu102_dev *dev, u32 target_fn,
 			return 0;
 		}
 
-		switch (fn) {
-		case NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER:
-			ret = tu102_gsp_run_cpu_sequencer(
-				dev,
-				(const struct r535_rpc_run_cpu_sequencer *)msg->data,
-				pay_len);
-			break;
-		case NV_VGPU_MSG_EVENT_OS_ERROR_LOG:
-			if (pay_len >= sizeof(struct r535_rpc_os_error_log)) {
-				const struct r535_rpc_os_error_log *err =
-					(const struct r535_rpc_os_error_log *)msg->data;
-				dev_err(&dev->pdev->dev,
-					"GSP Xid:%u (rl=%u ch=%u) %.*s\n",
-					err->except_type, err->runlist_id,
-					err->chid,
-					(int)sizeof(err->err_string),
-					err->err_string);
-			}
-			break;
-		case NV_VGPU_MSG_EVENT_RC_TRIGGERED:
-			if (pay_len >= 20U) {
-				const u32 *d = (const u32 *)msg->data;
+		if (res)
+			dev_warn(&dev->pdev->dev,
+				 "GSP async msg fn=0x%x nonzero result=0x%x priv=0x%x (ignored while waiting fn=%u)\n",
+				 fn, res, msg->rpc_result_private, target_fn);
 
-				dev_err(&dev->pdev->dev,
-					"GSP RC triggered: eng=0x%x chid=%u except=%u scope=%u\n",
-					d[0], d[1], d[2], d[3]);
-			}
-			break;
-		case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED:
-			dev_err(&dev->pdev->dev,
-				"GSP MMU_FAULT_QUEUED event (len=%u)\n", pay_len);
-			break;
-		case NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT:
-		case NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE:
-		case NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA:
-		case NV_VGPU_MSG_EVENT_POST_EVENT:
-			break;
-		default:
-			dev_info(&dev->pdev->dev,
-				 "GSP RPC msg event fn=0x%x len=%u\n",
-				 fn, pay_len);
-			break;
-		}
-
+		ret = tu102_gsp_handle_event(dev, msg, pay_len);
 		kvfree(msg);
 		if (ret)
 			return ret;
@@ -1289,7 +1300,7 @@ static void tu102_gsp_drain_events(struct tu102_dev *dev)
 		u32 rptr = READ_ONCE(*gsp->msgq_rptr);
 		u32 wptr = READ_ONCE(*gsp->msgq_wptr);
 		struct r535_gsp_rpc *msg;
-		u32 fn, pay_len;
+		u32 pay_len;
 
 		rmb();
 		if (rptr == wptr)
@@ -1299,46 +1310,8 @@ static void tu102_gsp_drain_events(struct tu102_dev *dev)
 		if (IS_ERR(msg))
 			break;
 
-		fn = msg->function;
 		pay_len = (msg->length >= sizeof(*msg)) ? (msg->length - sizeof(*msg)) : 0U;
-
-		switch (fn) {
-		case NV_VGPU_MSG_EVENT_OS_ERROR_LOG:
-			if (pay_len >= sizeof(struct r535_rpc_os_error_log)) {
-				const struct r535_rpc_os_error_log *err =
-					(const struct r535_rpc_os_error_log *)msg->data;
-				dev_err(&dev->pdev->dev,
-					"GSP Xid:%u (rl=%u ch=%u) %.*s\n",
-					err->except_type, err->runlist_id,
-					err->chid,
-					(int)sizeof(err->err_string),
-					err->err_string);
-			}
-			break;
-		case NV_VGPU_MSG_EVENT_RC_TRIGGERED:
-			if (pay_len >= 20U) {
-				const u32 *d = (const u32 *)msg->data;
-
-				dev_err(&dev->pdev->dev,
-					"GSP RC triggered: eng=0x%x chid=%u except=%u scope=%u\n",
-					d[0], d[1], d[2], d[3]);
-			}
-			break;
-		case NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED:
-			dev_err(&dev->pdev->dev,
-				"GSP MMU_FAULT_QUEUED event (len=%u)\n", pay_len);
-			break;
-		case NV_VGPU_MSG_EVENT_UCODE_LIBOS_PRINT:
-		case NV_VGPU_MSG_EVENT_PERF_BRIDGELESS_INFO_UPDATE:
-		case NV_VGPU_MSG_EVENT_GSP_SEND_USER_SHARED_DATA:
-		case NV_VGPU_MSG_EVENT_POST_EVENT:
-			break;
-		default:
-			dev_info(&dev->pdev->dev,
-				 "GSP RPC msg event fn=0x%x len=%u\n",
-				 fn, pay_len);
-			break;
-		}
+		(void)tu102_gsp_handle_event(dev, msg, pay_len);
 		kvfree(msg);
 	}
 
