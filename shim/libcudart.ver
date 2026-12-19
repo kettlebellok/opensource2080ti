@@ -1,0 +1,7 @@
+libcudart.so.12 {
+    global:
+        __cuda*;
+        cuda*;
+    local:
+        *;
+};

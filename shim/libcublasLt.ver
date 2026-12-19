@@ -1,0 +1,17 @@
+libcublasLt.so.12 {
+    global:
+        cublasLtCreate;
+        cublasLtDestroy;
+        cublasLtMatmul;
+        cublasLtMatmulDescCreate;
+        cublasLtMatmulDescDestroy;
+        cublasLtMatmulDescSetAttribute;
+        cublasLtMatmulPreferenceCreate;
+        cublasLtMatmulPreferenceDestroy;
+        cublasLtMatmulAlgoGetHeuristic;
+        cublasLtMatrixLayoutCreate;
+        cublasLtMatrixLayoutDestroy;
+        cublasLtMatrixLayoutSetAttribute;
+    local:
+        *;
+};

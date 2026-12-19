@@ -1,0 +1,19 @@
+libcublas.so.12 {
+    global:
+        cublasCreate_v2;
+        cublasDestroy_v2;
+        cublasSetStream_v2;
+        cublasSetWorkspace_v2;
+        cublasSetMathMode;
+        cublasGetStatusString;
+        cublasSgemm_v2;
+        cublasSgemmBatched;
+        cublasSgemmStridedBatched;
+        cublasGemmEx;
+        cublasGemmBatchedEx;
+        cublasGemmStridedBatchedEx;
+        cublasStrsmBatched;
+        cublas_shim_gemm_scaled;
+    local:
+        *;
+};

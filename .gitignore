@@ -1,0 +1,27 @@
+# Kernel build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+
+# Userspace build & binaries
+*.a
+*.so
+*.so.*
+*.cubin
+tu102_ctl
+mycuda_test
+shim/test_shim
+shim/test_cublas
+
+# Logs & scratch outputs
+server_out/
+stage2_out/
+stage3_out*/
+CH0=
+*.md
